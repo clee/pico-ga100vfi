@@ -695,7 +695,7 @@ int main(void) {
                    clock_get_hz(clk_sys) / 1000000, VSEL_STR, reset_note);
 #endif
         }
-        else if (c == 'u') unlock_cmd();
+        else if (c == 'u') { unlock_cmd(); unlock_config(); }
         else if (c == 'z') lock_status_cmd();
         else if (c == 'y') trace_dump(0);
         else if (c == 'w') revert_cmd();
