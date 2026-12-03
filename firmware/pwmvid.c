@@ -243,6 +243,26 @@ static void unlock_cmd(void) {
     pmbus_w16(0x46, 0x1229);
 }
 
+// Runs after unlock_cmd() on every `u`: write reg 0x13 = 0x00 and config ID
+// 0x46 = 0x1229 (stops GPU devinit re-locking the controller) and read both
+// back. unlock_cmd() returns early when the controller already reports MATCH
+// (it can keep that across a soft-off while the Pico stays powered), which
+// would otherwise skip these writes — the stale-CML pitfall. Both writes are
+// idempotent, and the console's unlock path relies on them being re-issued.
+static void unlock_config(void) {
+    uint8_t cml = 0, wp = 0x00, cfg[2] = { 0, 0 };
+    bool wok = pmbus_w(0x13, &wp, 1);
+    wok &= pmbus_w16(0x46, 0x1229);
+    bool rwp = pmbus_r(0x13, &wp, 1);
+    bool rcfg = pmbus_r(0x46, cfg, 2);
+    bool rcml = pmbus_r(0x7E, &cml, 1);
+    printf("unlock %s wp=", !rcml ? "ERR" : (cml & 0x08) ? "MATCH" : "LOCKED");
+    if (rwp) printf("%02x", wp); else printf("ERR");
+    printf(" cfg=");
+    if (rcfg) printf("%02x%02x", cfg[1], cfg[0]); else printf("ERR");
+    printf("%s\n", wok ? "" : " write=ERR");
+}
+
 static void lock_status_cmd(void) {
     uint8_t cml, e1[2], v21[2];
     if (!pmbus_r(0x7E, &cml, 1) || !pmbus_r(0xE1, e1, 2) || !pmbus_r(0x21, v21, 2)) {
@@ -369,12 +389,43 @@ static void trace_dump(int n) {
     printf("\n");
 }
 
+// Live oscilloscope stream: binary 16-bit LE ADC samples at the requested
+// rate until the host sends any byte (the console sends 's'). The header is
+// flushed first so the host can align the binary framing byte-exactly.
+static void stream_cmd(int hz) {
+    if (hz < 10) hz = 10;
+    if (hz > 2000) hz = 2000;
+    printf("stream start hz=%d sample_ns=%.1f\n", hz, sample_ns);
+    stdio_flush();
+    uint32_t period_us = 1000000u / (uint32_t)hz;
+    if (period_us == 0) period_us = 1;
+    adc_run(false);
+    adc_fifo_drain();
+    adc_select_input(NVVDD_ADC_CH);
+    uint64_t next = time_us_64();
+    while (true) {
+        if (getchar_timeout_us(0) != PICO_ERROR_TIMEOUT) break;
+        next += period_us;
+        int64_t wait = (int64_t)(next - time_us_64());
+        if (wait > 0) sleep_us((uint32_t)wait);
+        else next = time_us_64();   // fell behind: resync, never burst
+        uint16_t v = adc_read();    // one-shot conversion (FIFO/DMA idle)
+        putchar_raw(v & 0xff);
+        putchar_raw(v >> 8);
+    }
+    adc_run(false);
+    adc_fifo_drain();
+    printf("\nstream stop\n");
+    stdio_flush();
+}
+
 #else // !NVVDD_ADC
 
 static void adc_init_capture(void) {}
 static void capture_start(void) {}
 static void capture_stop(void) {}
 static void trace_dump(int n) { (void)n; printf("trace: built without NVVDD_ADC\n"); }
+static void stream_cmd(int hz) { (void)hz; printf("stream: built without NVVDD_ADC\n"); }
 
 #endif // NVVDD_ADC
 
@@ -612,7 +663,7 @@ int main(void) {
     printf("last reset: %s\n", reset_note);
     printf("commands: v=status  r=pex-reset  j/J=hold/release PEX_RST"
            "  u=unlock  z=lock-status  y=trace  g<args>=glitch  w=revert"
-           "  k/K=fast/stock profile  b=bootsel"
+           "  k/K=fast/stock profile  S<hz>/s=stream  b=bootsel"
            "  @s/@r/@w/@q/@F/@L/@U=i2c\n");
 
     char line[96];
@@ -625,12 +676,14 @@ int main(void) {
                 line[ll] = 0;
                 if (line[0] == '@') i2c_cmd(line);
                 else if (line[0] == 'g') glitch_cmd(line);
+                else if (line[0] == 'S') stream_cmd((int)strtol(line + 1, NULL, 10));
                 ll = -1;
             } else if (ll < (int)sizeof line - 1) {
                 line[ll++] = (char)c;
             }
         }
-        else if (c == '@' || c == 'g') { line[0] = (char)c; ll = 1; }
+        else if (c == '@' || c == 'g' || c == 'S') { line[0] = (char)c; ll = 1; }
+        else if (c == 's') printf("stream idle\n");
         else if (c == 'v') {
 #ifdef NVVDD_ADC
             nvvdd_refresh();
